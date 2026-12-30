@@ -144,11 +144,12 @@ def messages(start=0, mid=None):
     for x in rows("SELECT ts,event,trace_id,message_id,attributes FROM logs WHERE service='broker' AND event LIKE 'message.%' AND message_id IS NOT NULL AND " + where + " ORDER BY ts, rowid LIMIT 50000", args):
         ev.setdefault(x["message_id"], []).append((x["ts"], x["event"][8:], json.loads(x["attributes"]), x["trace_id"]))
     t, out = now(), {}
+    own = {x["message_id"]: ME if x["mine"] else x["peer"] for x in rows("SELECT message_id,mine,peer FROM chat WHERE " + ("message_id=?" if mid else "ts>=?"), (mid,) if mid else (start - 60000,))}
     for m, e in ev.items():
         first = next((x for x in e if x[1] in ("accepted", "rejected") and not x[2].get("duplicate")), None)
         if not first:
             continue
-        r = {"id": "msg:" + m, "name": m, "ts": first[0], "trace": first[3], "src": first[2].get("sender") or "", "to": first[2].get("to", ""), "state": "pending", "tries": []}
+        r = {"id": "msg:" + m, "name": m, "ts": first[0], "trace": first[3], "src": first[2].get("sender") or "", "to": first[2].get("to", ""), "state": "pending", "nack": 0, "tries": []}
         end = None
         if first[1] == "rejected":
             r["state"] = "rejected"; end = first[0]
@@ -162,10 +163,16 @@ def messages(start=0, mid=None):
                 good = a.get("state") == "Delivered"
                 if last and last["status"] in ("wait", "timeout"):
                     last["end"], last["status"] = ts, "ok" if good else "error"
+                    if not good:
+                        last["why"] = "báo thất bại"
+                if not good:
+                    r["nack"] += 1
                 if good and r["state"] == "pending":
                     r["state"] = "delivered"; end = ts
             if kind == "acked" and good:
                 break
+        if not r["src"] and m in own:      # tin của chính Observer thì biết chắc ai gửi
+            r["src"] = own[m]
         r["ms"] = (end if end is not None else t) - r["ts"]
         r["re"] = max(0, len(r["tries"]) - 1); r["ok"] = r["state"] == "delivered"
         r["late"] = r["state"] == "pending" and r["ms"] > 30000
@@ -208,7 +215,7 @@ def dashboard(minutes=30):
         return {"id": r["trace_id"], "ts": r["ts"], "src": r["service"], "ok": r["status"] == "ok", "ms": r["duration_ms"], "probe": probe,
                 "name": r["message_id"] if probe else r["conversation_id"] or shown({"message_id": r["message_id"]})["message_id"] or r["trace_id"][:12], "re": sum(x["attempt"] > 0 for x in sent),
                 "lost": any(x["status"] == "ok" for x in sent) and not any(x["operation"] == "process" for x in k)}
-    msgs = [{k: r[k] for k in ("id", "name", "ts", "src", "to", "state", "ok", "ms", "re", "late")} | {"msg": True, "probe": False, "lost": False} for r in messages(start).values()]
+    msgs = [{k: r[k] for k in ("id", "name", "ts", "src", "to", "state", "ok", "ms", "re", "late", "nack")} | {"msg": True, "probe": False, "lost": False} for r in messages(start).values()]
     if PUBLIC:
         for r in msgs:
             full = r["name"]; r["name"] = hide(full); r["id"] = "msg:" + hashlib.sha256(full.encode()).hexdigest()[:24]; alias[r["id"][4:]] = full
@@ -386,7 +393,7 @@ def chat_list():
         r["payload"] = json.loads(r["payload"]) if len(r["payload"]) < 20000 else {"text": r["payload"][:2000]}
         if r["mine"]:
             seen_at = messages(mid=r["message_id"]).get(r["message_id"])
-            r["state"] = "answered" if r["message_id"] in answered or r["trace_id"] in answered else seen_at["state"] if seen_at else "sent"
+            r["state"] = "answered" if r["message_id"] in answered or r["trace_id"] in answered else "failed" if seen_at and seen_at["state"] == "pending" and seen_at["nack"] else seen_at["state"] if seen_at else "sent"
             r["trace"] = "msg:" + (hashlib.sha256(r["message_id"].encode()).hexdigest()[:24] if PUBLIC else r["message_id"])
     return out
 def chat_inbox():

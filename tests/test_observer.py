@@ -93,6 +93,14 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual(self.push(ev)[1], {"accepted": 0, "duplicates": 5})
         t = self.call("/v1/traces/msg:m-re")[1]
         self.assertEqual([(s["service"], s["status"]) for s in t["spans"]], [("broker", "ok"), ("agent_on", "timeout"), ("agent_on", "ok")])
+    def test_agent_bao_that_bai(self):
+        self.push([broker_tap.parse(x) for x in (
+            line(0, "[t9] Accepted message m-bad for agent_on (duplicate=false)"), line(.1, "[t9] Agent agent_on pulled message m-bad via GET /receive; waiting for ACK"),
+            line(.2, "[t9] ACK failed from agent_on for message m-bad; status now Pending after 1 attempt(s)"))])
+        s = self.call("/v1/traces/msg:m-bad")[1]["spans"][-1]
+        self.assertEqual((s["service"], s["status"], s["why"]), ("agent_on", "error", "báo thất bại"))
+        d = next(x for x in self.call("/v1/dashboard")[1]["traces"] if x["name"] == "m-bad")
+        self.assertEqual((d["state"], d["nack"]), ("pending", 1))
     def test_khong_lo_dia_chi_va_token(self):
         e = broker_tap.parse(line(1, '[t2] Delivery attempt failed for message m-f: Post "http://10.9.9.9:99/x": connection refused'))
         self.assertNotIn("10.9.9.9", json.dumps(e))
