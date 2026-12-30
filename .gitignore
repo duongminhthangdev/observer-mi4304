@@ -1,0 +1,9 @@
+*.env
+*.credential
+*.identity-secret
+*.pem
+*.key
+*.db
+*.db-*
+VERSION
+__pycache__/

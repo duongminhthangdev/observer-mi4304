@@ -1,0 +1,42 @@
+name: Kiểm thử và triển khai
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  kiem-thu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Không để lọt tệp khóa
+        run: |
+          if git ls-files | grep -Ei '\.(env|credential|identity-secret|pem|key|db)$'; then
+            echo "Có tệp khóa hoặc dữ liệu trong kho mã. Xóa chúng và đổi khóa."; exit 1
+          fi
+      - name: Kiểm tra cú pháp
+        run: |
+          python3 -m py_compile *.py
+          for f in *.sh; do bash -n "$f"; done
+      - name: Chạy kiểm thử
+        run: python3 -m unittest discover -s tests -v
+
+  phat-hanh:
+    needs: kiem-thu
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency: phat-hanh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Đánh dấu bản đã đạt để server kéo về
+        run: git push origin HEAD:refs/heads/deploy
