@@ -133,3 +133,9 @@ Phần "Hỏi một Agent" gửi tin qua Broker dưới tên `OBSERVER_AGENT_ID`
 ## API
 
 `POST /v1/events`, `POST /v1/metrics`, `GET /v1/dashboard`, `GET /v1/health`, `GET /v1/logs`, `GET /v1/traces/{trace_id}`, `GET /v1/metrics/{name}`, `GET /health`.
+
+## Tin nhắn bị kẹt
+
+- **Đang kẹt**: đã gửi từ 10 lần, Broker còn gửi lại trong 10 phút qua.
+- **Từng bị kẹt**: đã giao được, hoặc quá 10 phút không thấy Broker gửi lại. Hiện 20 tin gần nhất trong 30 ngày, vẫn mở được trace.
+- Sau 7 ngày, mỗi tin kẹt chỉ giữ 60 sự kiện đầu và 60 sự kiện cuối; log của tin bình thường bị xóa.

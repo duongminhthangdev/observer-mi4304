@@ -130,6 +130,24 @@ def stuck():
     t = now()
     return rows("SELECT message_id,dest,first_ts,last_ts,tries,why FROM msg WHERE done=0 AND tries>=? AND last_ts>=? ORDER BY tries DESC LIMIT 50", (STUCK, t - 600000))
 
+def past():
+    """Tin từng bị kẹt: đã giao được, hoặc quá 10 phút không thấy Broker gửi lại nữa."""
+    return rows("SELECT message_id,dest,first_ts,last_ts,tries,why,done FROM msg WHERE tries>=? AND (done=1 OR last_ts<?) ORDER BY last_ts DESC LIMIT 20", (STUCK, now() - 600000))
+
+def prune(t):
+    """Dọn dữ liệu cũ. Tin từng kẹt được giữ 30 ngày: sau 7 ngày chỉ bỏ các lần gửi lại ở giữa, giữ đoạn đầu và đoạn cuối để vẫn dựng được trace."""
+    day = 86400000; week = t - 7 * day
+    write("DELETE FROM msg WHERE last_ts<?", [(t - 30 * day,)])
+    write("DELETE FROM spans WHERE ts<? AND trace_id IN (SELECT trace_id FROM spans WHERE operation='probe' AND ts<?)", [(t - day, t - day)])
+    write("DELETE FROM logs WHERE ts<? AND event LIKE 'message.%' AND (message_id IS NULL OR message_id NOT IN (SELECT message_id FROM msg WHERE tries>=?))", [(week, STUCK)])
+    for m in rows("SELECT message_id AS i FROM msg WHERE tries>=? AND first_ts<?", (STUCK, week)):
+        part = "SELECT rowid FROM logs WHERE message_id=:i AND event LIKE 'message.%' ORDER BY ts"
+        write(f"""DELETE FROM logs WHERE message_id=:i AND ts<:w AND event LIKE 'message.%' AND rowid NOT IN (SELECT * FROM ({part}, rowid LIMIT 60))
+          AND rowid NOT IN (SELECT * FROM ({part} DESC, rowid DESC LIMIT 60))""", [{"i": m["i"], "w": week}])
+    write("DELETE FROM logs WHERE ts<? AND event NOT LIKE 'message.%'", [(t - 90 * day,)])
+    for k, days in (("spans", 7), ("chat", 30), ("metric_points", 30), ("health_checks", 7)):
+        write(f"DELETE FROM {k} WHERE ts<?", [(t - days * day,)])
+
 def ingest(events, owner):
     if not isinstance(events, list) or len(events) > 500:
         raise Bad("events phải là danh sách tối đa 500 phần tử")
@@ -218,6 +236,11 @@ def messages(start=0, mid=None):
                 break
         if not r["src"] and m in own:      # tin của chính Observer thì biết chắc ai gửi
             r["src"] = own[m]
+        r["stop"] = None      # Broker đã thôi gửi lại: tính thời gian tới lần cuối, không tính tới bây giờ
+        if r["state"] == "pending" and no + 1 >= STUCK and e[-1][0] < t - 600000:
+            r["stop"] = end = e[-1][0]
+            if r["tries"] and r["tries"][-1]["end"] is None:
+                r["tries"][-1]["end"], r["tries"][-1]["status"] = end, "timeout"
         r["ms"] = (end if end is not None else t) - r["ts"]
         r["re"] = max(0, r["tries"][-1]["no"]) if r["tries"] else 0; r["ok"] = r["state"] == "delivered"
         r["late"] = r["state"] == "pending" and r["ms"] > 30000
@@ -261,19 +284,20 @@ def dashboard(minutes=30):
         return {"id": r["trace_id"], "ts": r["ts"], "src": r["service"], "ok": r["status"] == "ok", "ms": r["duration_ms"], "probe": probe,
                 "name": r["message_id"] if probe else r["conversation_id"] or shown({"message_id": r["message_id"]})["message_id"] or r["trace_id"][:12], "re": sum(x["attempt"] > 0 for x in sent),
                 "lost": any(x["status"] == "ok" for x in sent) and not any(x["operation"] == "process" for x in k)}
-    msgs = [{k: r[k] for k in ("id", "name", "ts", "src", "to", "state", "ok", "ms", "re", "late", "nack")} | {"msg": True, "probe": False, "lost": False} for r in messages(start).values()]
-    jam = stuck(); have = {r["name"] for r in msgs}
-    for j in jam[:20]:
+    brief = lambda r: {k: r[k] for k in ("id", "name", "ts", "src", "to", "state", "ok", "ms", "re", "late", "nack", "stop")} | {"msg": True, "probe": False, "lost": False}
+    msgs = [brief(r) for r in messages(start).values()]
+    jam, gone = stuck(), past(); have = {r["name"] for r in msgs}
+    for j in jam + gone:
         if j["message_id"] not in have:
             r = messages(mid=j["message_id"]).get(j["message_id"])
             if r:
-                old.append({k: r[k] for k in ("id", "name", "ts", "src", "to", "state", "ok", "ms", "re", "late", "nack")} | {"msg": True, "probe": False, "lost": False})
+                old.append(brief(r))
     if PUBLIC:
         for r in msgs + old:
             full = r["name"]; r["name"] = hide(full); r["id"] = "msg:" + hashlib.sha256(full.encode()).hexdigest()[:24]; alias[r["id"][4:]] = full
         while len(alias) > 60000:
             alias.pop(next(iter(alias)))
-    for j in jam:
+    for j in jam + gone:
         full = j.pop("message_id"); j["name"] = hide(full) if PUBLIC else full
         j["id"] = "msg:" + (hashlib.sha256(full.encode()).hexdigest()[:24] if PUBLIC else full)
     own = [item(r) for r in roots]
@@ -287,7 +311,7 @@ def dashboard(minutes=30):
     probes = [item(r, True) for r in rows("SELECT * FROM spans WHERE operation='probe' AND ts>=? ORDER BY ts DESC LIMIT 90", (start,))]
     return {"start": start, "minutes": minutes, "version": VERSION, "now": now(), "slow": SLOW, "every": EVERY, "infra": infra, "registry": reg, "chat": bool(CHAT_KEY and "broker" in INFRA), "online": online,
             "traffic": {"n": len(req), "bad": sum(failed(r) for r in req), "re": sum(r["re"] for r in req), "p95": p95([r["ms"] for r in req if r["ok"]]),
-                        "me": [{"n": q["n"], "bad": q["bad"], "re": q["re"], "p95": p95(q["ms"])} for q in per]}, "stuck": jam, "traces": sorted(msgs, key=lambda r: -r["ts"])[:200] + old + own[:200] + probes, "feed": bool(rows("SELECT 1 FROM metric_points WHERE name='broker_feed' AND ts>=? LIMIT 1", (now() - 35000,)))}
+                        "me": [{"n": q["n"], "bad": q["bad"], "re": q["re"], "p95": p95(q["ms"])} for q in per]}, "stuck": jam, "past": gone, "traces": sorted(msgs, key=lambda r: -r["ts"])[:200] + old + own[:200] + probes, "feed": bool(rows("SELECT 1 FROM metric_points WHERE name='broker_feed' AND ts>=? LIMIT 1", (now() - 35000,)))}
 
 cache, cache_lock = {}, threading.Lock()
 def cached(minutes):
@@ -477,12 +501,7 @@ def chat_inbox():
 def cleanup():
     backfill()
     while True:
-        day = 86400000
-        write("DELETE FROM msg WHERE last_ts<?", [(now() - 30 * day,)])
-        write("DELETE FROM spans WHERE ts<? AND trace_id IN (SELECT trace_id FROM spans WHERE operation='probe' AND ts<?)", [(now() - day, now() - day)])
-        write("DELETE FROM logs WHERE ts<? AND event LIKE 'message.%'", [(now() - 7 * day,)])
-        for t, days in (("logs", 90), ("spans", 7), ("chat", 30), ("metric_points", 30), ("health_checks", 7)):
-            write(f"DELETE FROM {t} WHERE ts<?", [(now() - days * day,)])
+        prune(now())
         time.sleep(3600)
 
 class H(BaseHTTPRequestHandler):

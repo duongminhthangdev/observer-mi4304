@@ -118,6 +118,27 @@ class ObserverTest(unittest.TestCase):
         self.push([broker_tap.parse(line(40, "[t8] ACK success from agent_on for message m-ket; status now Delivered after 31 attempt(s)"))])
         time.sleep(2.2)
         self.assertFalse([x for x in self.call("/v1/dashboard")[1]["stuck"] if x["name"] == "m-ket"])
+        g = [x for x in self.call("/v1/dashboard")[1]["past"] if x["name"] == "m-ket"]
+        self.assertEqual([(x["done"], x["tries"]) for x in g], [(1, 31)])      # hết kẹt thì sang mục "từng bị kẹt"
+    def test_giu_trace_tin_tung_ket(self):
+        code = """
+import json, observer as o
+n, D = o.now(), 86400000
+def add(mid, start, end, turns):
+    ev = [(start, "message.accepted", {"to": "x", "sender": "y"})] + [(start + (end - start) * k // turns, "message.retried", {"to": "x", "attempt": k}) for k in range(1, turns + 1)]
+    o.write("INSERT INTO logs(event_id,ts,level,service,event,trace_id,message_id,attributes) VALUES(?,?,'WARN','broker',?,?,?,?)", [(f"{mid}{i}", t, e, "t", mid, json.dumps(a)) for i, (t, e, a) in enumerate(ev)])
+    o.track([(t, e, "t", mid, a) for t, e, a in ev])
+add("dang", n - 8 * D, n, 1000); add("tung", n - 9 * D, n - 8 * D, 1000); add("cu", n - 40 * D, n - 31 * D, 50); add("thuong", n - 8 * D, n - 8 * D, 1)
+o.prune(n); o.prune(n)
+count = lambda m: o.rows("SELECT count(*) AS n FROM logs WHERE message_id=?", (m,))[0]["n"]
+d = o.dashboard(); t = {r["name"]: r for r in d["traces"]}
+print(json.dumps({"stuck": [x["name"] for x in d["stuck"]], "past": [(x["name"], x["tries"], x["done"]) for x in d["past"]], "giu": count("tung"), "xoa": [count("cu"), count("thuong")],
+  "trace": [bool(o.message_trace(m)) for m in ("dang", "tung")], "ms": t["tung"]["ms"] == D, "stop": [bool(t[m]["stop"]) for m in ("dang", "tung")], "src": t["tung"]["src"]}))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "OBSERVER_DB": os.path.join(tmp, "x.db"), "PYTHONPATH": ROOT}
+            r = json.loads(subprocess.check_output([sys.executable, "-c", code], env=env, cwd=ROOT))
+        self.assertEqual(r, {"stuck": ["dang"], "past": [["tung", 1000, 0]], "giu": 120, "xoa": [0, 0], "trace": [True, True], "ms": True, "stop": [False, True], "src": "y"})
     def test_khong_lo_dia_chi_va_token(self):
         e = broker_tap.parse(line(1, '[t2] Delivery attempt failed for message m-f: Post "http://10.9.9.9:99/x": connection refused'))
         self.assertNotIn("10.9.9.9", json.dumps(e))
