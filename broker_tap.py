@@ -4,7 +4,7 @@ cd /opt/message-broker
 docker compose logs -f --no-log-prefix --timestamps --since 1h broker | OBSERVER_URL=https://... OBSERVER_KEY=... python3 broker_tap.py
 """
 import collections, hashlib, json, os, re, sys, threading, time, urllib.request
-from datetime import datetime, timezone
+from datetime import datetime
 
 URL, KEY = os.environ.get("OBSERVER_URL", "http://127.0.0.1:9000").rstrip("/"), os.environ.get("OBSERVER_KEY", "")
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)\s+")

@@ -34,8 +34,9 @@ CREATE TABLE IF NOT EXISTS spans(event_id TEXT PRIMARY KEY, ts INTEGER, duration
 CREATE TABLE IF NOT EXISTS metric_points(ts INTEGER, service TEXT, name TEXT, value REAL);
 CREATE TABLE IF NOT EXISTS health_checks(ts INTEGER, service TEXT, ok INTEGER, ms REAL, detail TEXT);
 CREATE TABLE IF NOT EXISTS chat(message_id TEXT PRIMARY KEY, ts INTEGER, mine INTEGER, peer TEXT, trace_id TEXT, type TEXT, reply_to TEXT, payload TEXT);
+CREATE TABLE IF NOT EXISTS msg(message_id TEXT PRIMARY KEY, dest TEXT, trace_id TEXT, first_ts INTEGER, last_ts INTEGER, tries INTEGER, why TEXT, done INTEGER);
 CREATE INDEX IF NOT EXISTS l1 ON logs(trace_id); CREATE INDEX IF NOT EXISTS l2 ON logs(message_id); CREATE INDEX IF NOT EXISTS l3 ON logs(ts);
-CREATE INDEX IF NOT EXISTS s1 ON spans(trace_id); CREATE INDEX IF NOT EXISTS s2 ON spans(message_id); CREATE INDEX IF NOT EXISTS s3 ON spans(ts);
+CREATE INDEX IF NOT EXISTS l4 ON logs(message_id, ts); CREATE INDEX IF NOT EXISTS s1 ON spans(trace_id); CREATE INDEX IF NOT EXISTS s2 ON spans(message_id); CREATE INDEX IF NOT EXISTS s3 ON spans(ts);
 CREATE INDEX IF NOT EXISTS m1 ON metric_points(name, ts); CREATE INDEX IF NOT EXISTS h1 ON health_checks(ts);
 """
 lock = threading.Lock()
@@ -98,6 +99,37 @@ def text(e, k, need=False, size=200):
         return None
     return SECRET_TEXT.sub("[REDACTED]", str(v))[:size]
 
+STUCK = 10        # gửi từ 10 lần trở lên mà chưa xong thì coi là kẹt
+REPEAT = "('message.retried','message.failed','message.pulled','message.pushed')"
+def track(items):
+    """Ghi tổng kết từng tin: gửi mấy lần, từ khi nào, vì sao. Nhận lại sự kiện cũ hay đến sai thứ tự đều không làm sai số."""
+    out = []
+    for ts, event, trace, mid, attrs in items:
+        try:
+            tries = int(attrs.get("attempt") or 0)
+        except (TypeError, ValueError):
+            tries = 0
+        why = attrs.get("reason") or ("Agent báo xử lý thất bại" if attrs.get("ack") == "failed" else None)
+        out.append((mid, attrs.get("to"), trace, ts, ts, tries, why, int(event == "message.rejected" or attrs.get("state") == "Delivered")))
+    write("""INSERT INTO msg VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET dest=coalesce(excluded.dest, msg.dest),
+      first_ts=min(msg.first_ts, excluded.first_ts), why=CASE WHEN excluded.why IS NOT NULL AND excluded.last_ts>=msg.last_ts THEN excluded.why ELSE msg.why END,
+      last_ts=max(msg.last_ts, excluded.last_ts), tries=max(msg.tries, excluded.tries), done=max(msg.done, excluded.done)""", out)
+def backfill():
+    """Chạy một lần sau khi nâng cấp: tổng kết từ log đã có."""
+    if rows("PRAGMA user_version")[0]["user_version"] >= 1:
+        return
+    at = 0
+    while True:
+        part = rows("SELECT rowid AS n,ts,event,trace_id,message_id,attributes FROM logs WHERE rowid>? AND service='broker' AND event LIKE 'message.%' AND message_id IS NOT NULL ORDER BY rowid LIMIT 5000", (at,))
+        if not part:
+            break
+        track([(x["ts"], x["event"], x["trace_id"], x["message_id"], json.loads(x["attributes"])) for x in part]); at = part[-1]["n"]
+    with lock, db:
+        db.execute("PRAGMA user_version=1")
+def stuck():
+    t = now()
+    return rows("SELECT message_id,dest,first_ts,last_ts,tries,why FROM msg WHERE done=0 AND tries>=? AND last_ts>=? ORDER BY tries DESC LIMIT 50", (STUCK, t - 600000))
+
 def ingest(events, owner):
     if not isinstance(events, list) or len(events) > 500:
         raise Bad("events phải là danh sách tối đa 500 phần tử")
@@ -125,6 +157,9 @@ def ingest(events, owner):
         else:
             raise Bad("kind phải là log hoặc span")
     n = write("INSERT OR IGNORE INTO logs VALUES(" + ",".join("?" * 10) + ")", ls) if ls else 0
+    seen_msgs = [(x[1], x[4], x[5], x[7], json.loads(x[9])) for x in ls if x[3] == "broker" and x[4].startswith("message.") and x[7]]
+    if seen_msgs:
+        track(seen_msgs)
     n += write("INSERT OR IGNORE INTO spans VALUES(" + ",".join("?" * 13) + ")", ss) if ss else 0
     return {"accepted": n, "duplicates": len(events) - n}
 
@@ -141,7 +176,13 @@ def messages(start=0, mid=None):
     """Dựng lại hành trình từng tin nhắn từ log của Broker. Chỉ tính tin mà Observer thấy lúc được nhận hoặc bị từ chối."""
     where, args = ("message_id=?", (mid,)) if mid else ("ts>=?", (start,))
     ev = {}
-    for x in rows("SELECT ts,event,trace_id,message_id,attributes FROM logs WHERE service='broker' AND event LIKE 'message.%' AND message_id IS NOT NULL AND " + where + " ORDER BY ts, rowid LIMIT 50000", args):
+    base = "SELECT ts,event,trace_id,message_id,attributes,rowid AS n FROM logs WHERE service='broker' AND event LIKE 'message.%' AND message_id IS NOT NULL AND " + where
+    if mid:      # tin gửi lại hàng nghìn lần: chỉ cần đoạn đầu và đoạn cuối
+        found = {x["n"]: x for x in rows(base + " ORDER BY ts, rowid LIMIT 60", args) + rows(base + " ORDER BY ts DESC, rowid DESC LIMIT 60", args)}
+        found = sorted(found.values(), key=lambda x: (x["ts"], x["n"]))
+    else:
+        found = rows(base + " ORDER BY ts, rowid LIMIT 50000", args)
+    for x in found:
         ev.setdefault(x["message_id"], []).append((x["ts"], x["event"][8:], json.loads(x["attributes"]), x["trace_id"]))
     t, out = now(), {}
     own = {x["message_id"]: ME if x["mine"] else x["peer"] for x in rows("SELECT message_id,mine,peer FROM chat WHERE " + ("message_id=?" if mid else "ts>=?"), (mid,) if mid else (start - 60000,))}
@@ -153,12 +194,16 @@ def messages(start=0, mid=None):
         end = None
         if first[1] == "rejected":
             r["state"] = "rejected"; end = first[0]
+        no = 0
         for ts, kind, a, _ in e:
+            if kind == "retried":
+                no = max(no, int(a.get("attempt") or 1) - 1)
             last = r["tries"][-1] if r["tries"] else None
             if kind in ("pulled", "pushed", "failed"):
                 if last and last["end"] is None:
                     last["end"], last["status"] = ts, "timeout"
-                r["tries"].append({"ts": ts, "end": ts if kind == "failed" else None, "status": "error" if kind == "failed" else "wait", "why": a.get("reason", "")})
+                no = max(no, r["tries"][-1]["no"] + 1 if r["tries"] and no <= r["tries"][-1]["no"] else no)
+                r["tries"].append({"ts": ts, "no": no, "end": ts if kind == "failed" else None, "status": "error" if kind == "failed" else "wait", "why": a.get("reason", "")})
             elif kind == "acked":
                 good = a.get("state") == "Delivered"
                 if last and last["status"] in ("wait", "timeout"):
@@ -174,7 +219,7 @@ def messages(start=0, mid=None):
         if not r["src"] and m in own:      # tin của chính Observer thì biết chắc ai gửi
             r["src"] = own[m]
         r["ms"] = (end if end is not None else t) - r["ts"]
-        r["re"] = max(0, len(r["tries"]) - 1); r["ok"] = r["state"] == "delivered"
+        r["re"] = max(0, r["tries"][-1]["no"]) if r["tries"] else 0; r["ok"] = r["state"] == "delivered"
         r["late"] = r["state"] == "pending" and r["ms"] > 30000
         out[m] = r
     return out
@@ -185,10 +230,10 @@ def message_trace(mid):
         return None
     span = lambda ts, ms, svc, op, st, n, why="": {"ts": ts, "duration_ms": ms, "service": svc, "operation": op, "status": st, "attempt": n, "why": why}
     tries, t = r["tries"], now()
-    show = list(enumerate(tries)) if len(tries) <= 4 else [(0, tries[0])] + list(enumerate(tries))[-3:]
+    show = tries if len(tries) <= 4 else tries[:1] + tries[-3:]
     first = tries[0]["ts"] if tries else r["ts"] + r["ms"]
     out = [span(r["ts"], first - r["ts"], "broker", "queue", "rejected" if r["state"] == "rejected" else "ok" if tries else "wait", 0)]
-    out += [span(x["ts"], (x["end"] if x["end"] is not None else t) - x["ts"], r["to"], "handle", x["status"], n, x["why"]) for n, x in show]
+    out += [span(x["ts"], (x["end"] if x["end"] is not None else t) - x["ts"], r["to"], "handle", x["status"], x["no"], x["why"]) for x in show]
     same = [m["message_id"] for m in rows("SELECT DISTINCT message_id FROM logs WHERE trace_id=? AND service='broker' AND message_id IS NOT NULL LIMIT 50", (r["trace"],))] if r["trace"] != "default-trace-xyz" else [mid]
     return {"trace_id": r["id"], "trace": r["trace"], "same": len(same), "spans": out, "logs": logs({"message_id": mid})}
 
@@ -206,6 +251,7 @@ def dashboard(minutes=30):
     for x in rows("SELECT ts,value FROM metric_points WHERE name='agents_online' AND ts>=? ORDER BY ts", (start,)):
         online[slot(x["ts"])] = x["value"]
     # request do các nhóm gửi tới: span gốc có operation="request"
+    old = []
     roots = rows("SELECT * FROM spans WHERE operation='request' AND parent_span_id IS NULL AND ts>=? ORDER BY ts DESC LIMIT 5000", (start,))
     kids = {}
     for x in rows("SELECT trace_id,operation,status,attempt FROM spans WHERE ts>=? AND operation IN ('deliver','process')", (start,)):
@@ -216,11 +262,20 @@ def dashboard(minutes=30):
                 "name": r["message_id"] if probe else r["conversation_id"] or shown({"message_id": r["message_id"]})["message_id"] or r["trace_id"][:12], "re": sum(x["attempt"] > 0 for x in sent),
                 "lost": any(x["status"] == "ok" for x in sent) and not any(x["operation"] == "process" for x in k)}
     msgs = [{k: r[k] for k in ("id", "name", "ts", "src", "to", "state", "ok", "ms", "re", "late", "nack")} | {"msg": True, "probe": False, "lost": False} for r in messages(start).values()]
+    jam = stuck(); have = {r["name"] for r in msgs}
+    for j in jam[:20]:
+        if j["message_id"] not in have:
+            r = messages(mid=j["message_id"]).get(j["message_id"])
+            if r:
+                old.append({k: r[k] for k in ("id", "name", "ts", "src", "to", "state", "ok", "ms", "re", "late", "nack")} | {"msg": True, "probe": False, "lost": False})
     if PUBLIC:
-        for r in msgs:
+        for r in msgs + old:
             full = r["name"]; r["name"] = hide(full); r["id"] = "msg:" + hashlib.sha256(full.encode()).hexdigest()[:24]; alias[r["id"][4:]] = full
         while len(alias) > 60000:
             alias.pop(next(iter(alias)))
+    for j in jam:
+        full = j.pop("message_id"); j["name"] = hide(full) if PUBLIC else full
+        j["id"] = "msg:" + (hashlib.sha256(full.encode()).hexdigest()[:24] if PUBLIC else full)
     own = [item(r) for r in roots]
     req = msgs or own
     failed = lambda r: r["state"] == "rejected" or r["late"] if r.get("msg") else not r["ok"]
@@ -232,7 +287,7 @@ def dashboard(minutes=30):
     probes = [item(r, True) for r in rows("SELECT * FROM spans WHERE operation='probe' AND ts>=? ORDER BY ts DESC LIMIT 90", (start,))]
     return {"start": start, "minutes": minutes, "version": VERSION, "now": now(), "slow": SLOW, "every": EVERY, "infra": infra, "registry": reg, "chat": bool(CHAT_KEY and "broker" in INFRA), "online": online,
             "traffic": {"n": len(req), "bad": sum(failed(r) for r in req), "re": sum(r["re"] for r in req), "p95": p95([r["ms"] for r in req if r["ok"]]),
-                        "me": [{"n": q["n"], "bad": q["bad"], "re": q["re"], "p95": p95(q["ms"])} for q in per]}, "traces": sorted(msgs, key=lambda r: -r["ts"])[:200] + own[:200] + probes, "feed": bool(rows("SELECT 1 FROM metric_points WHERE name='broker_feed' AND ts>=? LIMIT 1", (now() - 35000,)))}
+                        "me": [{"n": q["n"], "bad": q["bad"], "re": q["re"], "p95": p95(q["ms"])} for q in per]}, "stuck": jam, "traces": sorted(msgs, key=lambda r: -r["ts"])[:200] + old + own[:200] + probes, "feed": bool(rows("SELECT 1 FROM metric_points WHERE name='broker_feed' AND ts>=? LIMIT 1", (now() - 35000,)))}
 
 cache, cache_lock = {}, threading.Lock()
 def cached(minutes):
@@ -264,7 +319,18 @@ def logs(q):
     if q.get("q"):
         text_of = "service||' '||event||' '||ifnull(trace_id,'')||' '||ifnull(conversation_id,'')" + ("" if PUBLIC else "||' '||ifnull(message_id,'')")
         sql += f" AND (instr(lower({text_of}), lower(?)) OR message_id=?)"; a += [q["q"], q["q"]]
-    return rows(sql + " ORDER BY ts DESC, rowid DESC LIMIT ?", a + [max(1, min(1000, int(q.get("limit", 200))))])
+    lim = [max(1, min(1000, int(q.get("limit", 200))))]
+    if q.get("group") == "1":      # mỗi tin kẹt còn một dòng, kèm tổng số lần
+        rep = f"(service='broker' AND (event IN {REPEAT} OR (event='message.acked' AND level='WARN')))"
+        big = rows("SELECT * FROM msg WHERE tries>=? AND last_ts>=? ORDER BY last_ts DESC LIMIT 200", (STUCK, int(q.get("from", 0))))
+        ids = [m["message_id"] for m in big]; marks = ",".join("?" * len(ids))
+        out = rows(sql + f" AND NOT ({rep} AND message_id IN ({marks})) ORDER BY ts DESC, rowid DESC LIMIT ?", a + ids + lim)
+        for m in big:
+            x = rows(sql + f" AND {rep} AND message_id=? ORDER BY ts DESC, rowid DESC LIMIT 1", a + [m["message_id"]])
+            if x:
+                out.append({**x[0], "repeat": {"tries": m["tries"], "since": m["first_ts"], "to": m["dest"], "why": m["why"]}})
+        return sorted(out, key=lambda x: -x["ts"])[:lim[0]]
+    return rows(sql + " ORDER BY ts DESC, rowid DESC LIMIT ?", a + lim)
 
 # ---- việc chạy nền ----
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -409,8 +475,10 @@ def chat_inbox():
             time.sleep(wait); wait = min(120, wait * 2)
 
 def cleanup():
+    backfill()
     while True:
         day = 86400000
+        write("DELETE FROM msg WHERE last_ts<?", [(now() - 30 * day,)])
         write("DELETE FROM spans WHERE ts<? AND trace_id IN (SELECT trace_id FROM spans WHERE operation='probe' AND ts<?)", [(now() - day, now() - day)])
         write("DELETE FROM logs WHERE ts<? AND event LIKE 'message.%'", [(now() - 7 * day,)])
         for t, days in (("logs", 90), ("spans", 7), ("chat", 30), ("metric_points", 30), ("health_checks", 7)):
@@ -418,7 +486,7 @@ def cleanup():
         time.sleep(3600)
 
 class H(BaseHTTPRequestHandler):
-    server_version = "Observer/2.1"; timeout = 15
+    server_version = "Observer/2.2"; timeout = 15
     def log_message(self, *a): pass
     def send(self, code, body, kind="application/json; charset=utf-8", extra=()):
         b = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()

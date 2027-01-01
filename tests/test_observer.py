@@ -101,6 +101,23 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual((s["service"], s["status"], s["why"]), ("agent_on", "error", "báo thất bại"))
         d = next(x for x in self.call("/v1/dashboard")[1]["traces"] if x["name"] == "m-bad")
         self.assertEqual((d["state"], d["nack"]), ("pending", 1))
+    def test_gop_tin_ket(self):
+        ev = [line(0, "[t8] Accepted message m-ket for agent_on (duplicate=false)"), line(0, '[t8] Delivery attempt failed for message m-ket: resolve recipient "agent_on": not found')]
+        for i in range(2, 31):
+            ev += [line(i, f"[t8] No ACK yet for message m-ket: resending to agent_on (attempt {i})"), line(i, '[t8] Delivery attempt failed for message m-ket: resolve recipient "agent_on": not found')]
+        ev = [broker_tap.parse(x) for x in ev]
+        self.push(ev); self.push(ev)          # gửi trùng không làm tăng số lần
+        time.sleep(2.2)                       # dashboard dùng lại kết quả trong 2 giây
+        j = [x for x in self.call("/v1/dashboard")[1]["stuck"] if x["name"] == "m-ket"]
+        self.assertEqual([(x["dest"], x["tries"], x["why"]) for x in j], [("agent_on", 30, "không có địa chỉ")])
+        rows = [x for x in self.call("/v1/logs?group=1&limit=500")[1] if x["message_id"] == "m-ket"]
+        self.assertEqual(len(rows), 2)        # một dòng nhận tin, một dòng gộp
+        self.assertEqual([x["repeat"]["tries"] for x in rows if x.get("repeat")], [30])
+        t = self.call("/v1/traces/msg:m-ket")[1]
+        self.assertEqual([s["attempt"] for s in t["spans"][1:]], [0, 27, 28, 29])
+        self.push([broker_tap.parse(line(40, "[t8] ACK success from agent_on for message m-ket; status now Delivered after 31 attempt(s)"))])
+        time.sleep(2.2)
+        self.assertFalse([x for x in self.call("/v1/dashboard")[1]["stuck"] if x["name"] == "m-ket"])
     def test_khong_lo_dia_chi_va_token(self):
         e = broker_tap.parse(line(1, '[t2] Delivery attempt failed for message m-f: Post "http://10.9.9.9:99/x": connection refused'))
         self.assertNotIn("10.9.9.9", json.dumps(e))
